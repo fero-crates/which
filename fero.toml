@@ -1,0 +1,9 @@
+[package]
+name = "which"
+version = "0.1.0"
+description = "Cross-platform utility to locate executable programs in PATH"
+license = "MIT"
+repository = "https://github.com/fero-crates/which"
+authors = ["Fero Contributors"]
+categories = ["os", "command-line-utilities"]
+keywords = ["which", "path", "executable", "binary", "env"]
