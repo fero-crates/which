@@ -481,7 +481,6 @@ mod tests {
         let e2 = Error::CannotGetCurrentDir;
         let copy_e1 = e1;
         assert_eq!(e1, copy_e1);
-        assert_eq!(e1, e1.clone());
         assert_ne!(e1, e2);
         assert_eq!(format!("{}", e1), "cannot find binary path");
         assert_eq!(format!("{}", e2), "cannot get current directory");
@@ -537,7 +536,7 @@ mod tests {
         assert_eq!(first, exe1);
 
         let all = which_in_all("mytool", Some(joined.as_os_str()), &root).unwrap();
-        assert_eq!(all, vec![exe1.clone(), exe2.clone()]);
+        assert_eq!(all, vec![exe1, exe2]);
 
         let _ = fs::remove_dir_all(&root);
     }
