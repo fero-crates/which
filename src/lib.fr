@@ -1,19 +1,17 @@
+#![deny(missing_docs)]
 //! Cross-platform utility to locate executable programs in `PATH` or by direct
 //! path.
 //!
 //! # Platform Behavior
 //!
-//! - **Windows**: splits `PATH` using `;` (respecting quoted entries) and
-//!   checks candidates against `PATHEXT` (defaulting to `.COM;.EXE;.BAT;.CMD`
-//!   when unset). If a candidate already ends with a `PATHEXT` entry (ASCII
-//!   case-insensitive) or has an extension, it is tested as-is first before
-//!   appending each `PATHEXT` entry. Targets must be regular files. Names
-//!   containing `/`, `\`, or a drive prefix (such as `C:`) are resolved
-//!   directly rather than searching `PATH`.
-//! - **Unix (Linux / macOS)**: splits `PATH` using `:` and requires targets to
-//!   be regular files with at least one execute permission bit set (`mode &
-//!   0o111 != 0`). Names containing `/` are resolved directly rather than
-//!   searching `PATH`.
+//! - **Windows**: splits `PATH` using `;` (respecting quoted entries) and checks candidates against
+//!   `PATHEXT` (defaulting to `.COM;.EXE;.BAT;.CMD` when unset). If a candidate already ends with a
+//!   `PATHEXT` entry (ASCII case-insensitive) or has an extension, it is tested as-is first before
+//!   appending each `PATHEXT` entry. Targets must be regular files. Names containing `/`, `\`, or a
+//!   drive prefix (such as `C:`) are resolved directly rather than searching `PATH`.
+//! - **Unix (Linux / macOS)**: splits `PATH` using `:` and requires targets to be regular files
+//!   with at least one execute permission bit set (`mode & 0o111 != 0`). Names containing `/` are
+//!   resolved directly rather than searching `PATH`.
 //!
 //! # Examples
 //!
@@ -140,10 +138,7 @@ pub fn which_in<T: AsRef<OsStr>, P: AsRef<Path>>(
     cwd: P,
 ) -> Result<PathBuf, Error> {
     let found = find_binaries(binary_name.as_ref(), paths, cwd.as_ref(), true)?;
-    match found.into_iter().next() {
-        Some(path) => Ok(path),
-        None => Err(Error::CannotFindBinaryPath),
-    }
+    found.into_iter().next().ok_or(Error::CannotFindBinaryPath)
 }
 
 /// Locates all matching executable programs using an explicit `paths` search
@@ -292,10 +287,7 @@ fn has_path_separator(name: &OsStr) -> bool {
 
 #[cfg(target_os = "windows")]
 fn is_executable(path: &Path) -> bool {
-    match fs::metadata(path) {
-        Ok(meta) => meta.is_file(),
-        Err(_) => false,
-    }
+    fs::metadata(path).is_ok_and(|meta| meta.is_file())
 }
 
 #[cfg(target_os = "windows")]
@@ -387,18 +379,12 @@ fn has_path_separator(name: &OsStr) -> bool {
 
 #[cfg(not(any(target_os = "windows", target_os = "js")))]
 fn is_executable(path: &Path) -> bool {
-    match fs::metadata(path) {
-        Ok(meta) => meta.is_file() && (meta.permissions().mode() & 0o111) != 0,
-        Err(_) => false,
-    }
+    fs::metadata(path).is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111) != 0)
 }
 
 #[cfg(target_os = "js")]
 fn is_executable(path: &Path) -> bool {
-    match fs::metadata(path) {
-        Ok(meta) => meta.is_file(),
-        Err(_) => false,
-    }
+    fs::metadata(path).is_ok_and(|meta| meta.is_file())
 }
 
 #[cfg(not(target_os = "windows"))]
