@@ -32,3 +32,10 @@ jobs:
 
       - name: Test
         run: fero test --check -D warnings
+
+      - name: Check formatting
+        if: runner.os != 'Windows'
+        run: fero fmt --check
+
+      - name: Check documentation
+        run: fero doc --no-deps -D warnings
