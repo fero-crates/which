@@ -1,0 +1,147 @@
+#[cfg(not(any(target_os = "windows", target_os = "js")))]
+use std::os::unix::fs::PermissionsExt;
+use std::{
+    env,
+    ffi::OsStr,
+    fs,
+    path::{Path, PathBuf},
+    process,
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+use which::{Error, which, which_all, which_in, which_in_all};
+
+static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn new(label: &str) -> TempDirGuard {
+        let id = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let path = env::temp_dir().join(
+            format!(
+            "fero-which-it-{}-{}-{}",
+            label,
+            process::id(),
+            id
+        ),
+        );
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        TempDirGuard { path }
+    }
+
+    fn path(&self) -> &Path {
+        self.path.as_path()
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn make_exec(dir: &Path, name: &str) -> PathBuf {
+    let p = dir.join(name);
+    fs::write(&p, b"@echo off\r\n").unwrap();
+    p
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "js")))]
+fn make_exec(dir: &Path, name: &str) -> PathBuf {
+    let p = dir.join(name);
+    fs::write(&p, b"#!/bin/sh\n").unwrap();
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    p
+}
+
+#[cfg(target_os = "js")]
+fn make_exec(dir: &Path, name: &str) -> PathBuf {
+    let p = dir.join(name);
+    fs::write(&p, b"").unwrap();
+    p
+}
+
+#[cfg(target_os = "windows")]
+const SYSTEM_SHELL: &str = "cmd";
+#[cfg(not(target_os = "windows"))]
+const SYSTEM_SHELL: &str = "sh";
+
+#[test]
+fn locates_system_shell() {
+    let first = which(SYSTEM_SHELL).unwrap();
+    assert!(first.is_file());
+
+    let all = which_all(SYSTEM_SHELL).unwrap();
+    assert!(!all.is_empty());
+    assert_eq!(all[0], first);
+}
+
+#[test]
+fn which_in_and_which_in_all_public_api() {
+    let root = TempDirGuard::new("public-api");
+    let d1 = root.path().join("first");
+    let d2 = root.path().join("second");
+    fs::create_dir_all(&d1).unwrap();
+    fs::create_dir_all(&d2).unwrap();
+
+    let exe_name = format!("demo{}", env::consts::EXE_SUFFIX);
+    let e1 = make_exec(&d1, exe_name.as_str());
+    let e2 = make_exec(&d2, exe_name.as_str());
+
+    let paths = env::join_paths([d1.as_path(), d2.as_path(), d1.as_path()]).unwrap();
+    assert_eq!(which_in("demo", Some(paths.as_os_str()), root.path()).unwrap(), e1);
+    assert_eq!(
+        which_in_all("demo", Some(paths.as_os_str()), root.path()).unwrap(),
+        vec![e1.clone(), e2]
+    );
+
+    // Direct absolute path succeeds even with `None` paths.
+    assert_eq!(which_in(e1.as_os_str(), None, root.path()).unwrap(), e1);
+    assert_eq!(which(e1.as_os_str()).unwrap(), e1);
+
+    // Missing program yields `CannotFindBinaryPath`.
+    assert_eq!(
+        which_in("definitely-missing-tool", Some(paths.as_os_str()), root.path()),
+        Err(Error::CannotFindBinaryPath)
+    );
+}
+
+#[test]
+fn empty_name_and_empty_paths_fail() {
+    let root = TempDirGuard::new("empty");
+    let exe_name = format!("only{}", env::consts::EXE_SUFFIX);
+    let _exe = make_exec(root.path(), exe_name.as_str());
+
+    assert_eq!(which(""), Err(Error::CannotFindBinaryPath));
+    assert_eq!(which_all(""), Err(Error::CannotFindBinaryPath));
+    assert_eq!(
+        which_in("only", Some(OsStr::new("")), root.path()),
+        Err(Error::CannotFindBinaryPath)
+    );
+    assert_eq!(
+        which_in("only", None, root.path()),
+        Err(Error::CannotFindBinaryPath)
+    );
+}
+
+#[cfg(not(target_os = "windows"))]
+#[test]
+fn posix_empty_component_searches_cwd() {
+    let root = TempDirGuard::new("posix-cwd");
+    let bin = root.path().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+
+    let in_cwd = make_exec(root.path(), "app");
+    let in_bin = make_exec(&bin, "app");
+
+    let spec = format!(":{}", bin.display());
+    assert_eq!(
+        which_in_all("app", Some(OsStr::new(spec.as_str())), root.path()).unwrap(),
+        vec![in_cwd, in_bin]
+    );
+}

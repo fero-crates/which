@@ -1,0 +1,125 @@
+#[cfg(not(any(target_os = "windows", target_os = "js")))]
+use std::os::unix::fs::PermissionsExt;
+use std::{
+    bench::{Bencher, black_box},
+    env, fs,
+    path::{Path, PathBuf},
+    process,
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn new(label: &str) -> TempDirGuard {
+        let id = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let path = env::temp_dir().join(
+            format!(
+            "fero-which-bench-{}-{}-{}",
+            label,
+            process::id(),
+            id
+        ),
+        );
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        TempDirGuard { path }
+    }
+
+    fn path(&self) -> &Path {
+        self.path.as_path()
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn make_exec(dir: &Path, name: &str) -> PathBuf {
+    let p = dir.join(name);
+    fs::write(&p, b"@echo off\r\n").unwrap();
+    p
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "js")))]
+fn make_exec(dir: &Path, name: &str) -> PathBuf {
+    let p = dir.join(name);
+    fs::write(&p, b"#!/bin/sh\n").unwrap();
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    p
+}
+
+#[cfg(target_os = "js")]
+fn make_exec(dir: &Path, name: &str) -> PathBuf {
+    let p = dir.join(name);
+    fs::write(&p, b"").unwrap();
+    p
+}
+
+#[bench]
+fn bench_which_in_first_hit(b: &mut Bencher) {
+    let root = TempDirGuard::new("first-hit");
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for i in 0..8 {
+        let d = root.path().join(format!("bin{}", i));
+        fs::create_dir_all(&d).unwrap();
+        dirs.push(d);
+    }
+    let exe_name = format!("tool{}", env::consts::EXE_SUFFIX);
+    let _ = make_exec(&dirs[0], exe_name.as_str());
+    let joined = env::join_paths(dirs.iter().map(PathBuf::as_path)).unwrap();
+
+    b.iter(|| {
+        let found = which::which_in(black_box("tool"), Some(joined.as_os_str()), root.path());
+        black_box(found)
+    });
+}
+
+#[bench]
+fn bench_which_in_deep_miss(b: &mut Bencher) {
+    let root = TempDirGuard::new("deep-miss");
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for i in 0..8 {
+        let d = root.path().join(format!("bin{}", i));
+        fs::create_dir_all(&d).unwrap();
+        dirs.push(d);
+    }
+    let joined = env::join_paths(dirs.iter().map(PathBuf::as_path)).unwrap();
+
+    b.iter(|| {
+        let found = which::which_in(
+            black_box("nonexistent-tool"),
+            Some(joined.as_os_str()),
+            root.path(),
+        );
+        black_box(found)
+    });
+}
+
+#[bench]
+fn bench_which_in_all_matches(b: &mut Bencher) {
+    let root = TempDirGuard::new("all");
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let exe_name = format!("multi{}", env::consts::EXE_SUFFIX);
+    for i in 0..8 {
+        let d = root.path().join(format!("bin{}", i));
+        fs::create_dir_all(&d).unwrap();
+        if i % 2 == 0 {
+            let _ = make_exec(&d, exe_name.as_str());
+        }
+        dirs.push(d);
+    }
+    let joined = env::join_paths(dirs.iter().map(PathBuf::as_path)).unwrap();
+
+    b.iter(|| {
+        let found = which::which_in_all(black_box("multi"), Some(joined.as_os_str()), root.path());
+        black_box(found)
+    });
+}

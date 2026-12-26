@@ -1,6 +1,6 @@
 [package]
 name = "which"
-version = "0.1.1"
+version = "0.1.2"
 description = "Cross-platform utility to locate executable programs in PATH"
 license = "MIT"
 repository = "https://github.com/fero-crates/which"

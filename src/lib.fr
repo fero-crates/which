@@ -9,9 +9,14 @@
 //!   `PATHEXT` entry (ASCII case-insensitive) or has an extension, it is tested as-is first before
 //!   appending each `PATHEXT` entry. Targets must be regular files. Names containing `/`, `\`, or a
 //!   drive prefix (such as `C:`) are resolved directly rather than searching `PATH`.
-//! - **Unix (Linux / macOS)**: splits `PATH` using `:` and requires targets to be regular files
-//!   with at least one execute permission bit set (`mode & 0o111 != 0`). Names containing `/` are
-//!   resolved directly rather than searching `PATH`.
+//! - **Unix (Linux / macOS)**: splits `PATH` using `:` (empty components in a non-empty `PATH`,
+//!   such as `:/usr/bin` or `/bin::/usr/bin`, denote the current directory `.` per POSIX) and
+//!   requires targets to be regular files executable by the current user (`access(X_OK)` and at
+//!   least one execute bit set). Names containing `/` are resolved directly rather than searching
+//!   `PATH`.
+//! - **WebAssembly (`js-wasm32`)**: splits `PATH` using `:` (empty components in a non-empty `PATH`
+//!   denote `.`) and requires targets to be regular files (`metadata(path).is_file()`). Names
+//!   containing `/` are resolved directly.
 //!
 //! # Examples
 //!
@@ -31,8 +36,6 @@
 
 #[cfg(target_os = "windows")]
 use std::ffi::OsString;
-#[cfg(not(any(target_os = "windows", target_os = "js")))]
-use std::os::unix::fs::PermissionsExt;
 use std::{
     collections::HashSet,
     env,
@@ -40,6 +43,8 @@ use std::{
     fmt, fs,
     path::{Path, PathBuf},
 };
+#[cfg(not(any(target_os = "windows", target_os = "js")))]
+use std::{ffi::CString, os::unix::fs::PermissionsExt};
 
 /// Errors that can occur when locating an executable program.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -69,9 +74,10 @@ impl std::error::Error for Error {}
 ///
 /// # Errors
 ///
-/// Returns [`Error::CannotGetCurrentDir`] if the current working directory
-/// cannot be queried, or [`Error::CannotFindBinaryPath`] if `binary_name` is
-/// empty or no matching executable is found.
+/// Returns [`Error::CannotGetCurrentDir`] if resolving a relative path requires
+/// the current working directory and it cannot be queried, or
+/// [`Error::CannotFindBinaryPath`] if `binary_name` is empty or no matching
+/// executable is found.
 ///
 /// # Examples
 ///
@@ -79,9 +85,10 @@ impl std::error::Error for Error {}
 /// assert_eq!(which::which(""), Err(which::Error::CannotFindBinaryPath));
 /// ```
 pub fn which<T: AsRef<OsStr>>(binary_name: T) -> Result<PathBuf, Error> {
-    let cwd = env::current_dir().map_err(|_| Error::CannotGetCurrentDir)?;
     let paths = env::var_os("PATH");
-    which_in(binary_name, paths.as_deref(), cwd)
+    let mut cwd = CwdSource::Lazy(None);
+    let found = find_binaries(binary_name.as_ref(), paths.as_deref(), &mut cwd, true)?;
+    found.into_iter().next().ok_or(Error::CannotFindBinaryPath)
 }
 
 /// Locates all matching executable programs in the current process's `PATH`,
@@ -93,9 +100,10 @@ pub fn which<T: AsRef<OsStr>>(binary_name: T) -> Result<PathBuf, Error> {
 ///
 /// # Errors
 ///
-/// Returns [`Error::CannotGetCurrentDir`] if the current working directory
-/// cannot be queried, or [`Error::CannotFindBinaryPath`] if `binary_name` is
-/// empty or no matching executable is found.
+/// Returns [`Error::CannotGetCurrentDir`] if resolving a relative path requires
+/// the current working directory and it cannot be queried, or
+/// [`Error::CannotFindBinaryPath`] if `binary_name` is empty or no matching
+/// executable is found.
 ///
 /// # Examples
 ///
@@ -103,9 +111,9 @@ pub fn which<T: AsRef<OsStr>>(binary_name: T) -> Result<PathBuf, Error> {
 /// assert_eq!(which::which_all(""), Err(which::Error::CannotFindBinaryPath));
 /// ```
 pub fn which_all<T: AsRef<OsStr>>(binary_name: T) -> Result<Vec<PathBuf>, Error> {
-    let cwd = env::current_dir().map_err(|_| Error::CannotGetCurrentDir)?;
     let paths = env::var_os("PATH");
-    which_in_all(binary_name, paths.as_deref(), cwd)
+    let mut cwd = CwdSource::Lazy(None);
+    find_binaries(binary_name.as_ref(), paths.as_deref(), &mut cwd, false)
 }
 
 /// Locates an executable program using an explicit `paths` search list and
@@ -137,7 +145,8 @@ pub fn which_in<T: AsRef<OsStr>, P: AsRef<Path>>(
     paths: Option<&OsStr>,
     cwd: P,
 ) -> Result<PathBuf, Error> {
-    let found = find_binaries(binary_name.as_ref(), paths, cwd.as_ref(), true)?;
+    let mut cwd_src = CwdSource::Explicit(cwd.as_ref());
+    let found = find_binaries(binary_name.as_ref(), paths, &mut cwd_src, true)?;
     found.into_iter().next().ok_or(Error::CannotFindBinaryPath)
 }
 
@@ -165,15 +174,41 @@ pub fn which_in_all<T: AsRef<OsStr>, P: AsRef<Path>>(
     paths: Option<&OsStr>,
     cwd: P,
 ) -> Result<Vec<PathBuf>, Error> {
-    find_binaries(binary_name.as_ref(), paths, cwd.as_ref(), false)
+    let mut cwd_src = CwdSource::Explicit(cwd.as_ref());
+    find_binaries(binary_name.as_ref(), paths, &mut cwd_src, false)
 }
 
 // --- Core search logic -------------------------------------------------------
 
+#[cfg(target_os = "windows")]
+const EMPTY_PATH_IS_CWD: bool = false;
+#[cfg(not(target_os = "windows"))]
+const EMPTY_PATH_IS_CWD: bool = true;
+
+enum CwdSource<'a> {
+    Explicit(&'a Path),
+    Lazy(Option<PathBuf>),
+}
+
+impl<'a> CwdSource<'a> {
+    fn get(&mut self) -> Result<&Path, Error> {
+        match self {
+            CwdSource::Explicit(p) => Ok(*p),
+            CwdSource::Lazy(cached) => {
+                if cached.is_none() {
+                    let dir = env::current_dir().map_err(|_| Error::CannotGetCurrentDir)?;
+                    *cached = Some(dir);
+                }
+                cached.as_deref().ok_or(Error::CannotGetCurrentDir)
+            }
+        }
+    }
+}
+
 fn find_binaries(
     binary_name: &OsStr,
     paths: Option<&OsStr>,
-    cwd: &Path,
+    cwd: &mut CwdSource,
     first_only: bool,
 ) -> Result<Vec<PathBuf>, Error> {
     if binary_name.is_empty() {
@@ -185,14 +220,22 @@ fn find_binaries(
     let mut results: Vec<PathBuf> = Vec::new();
 
     if has_path_separator(binary_name) {
-        let candidate = resolve_relative(Path::new(binary_name), cwd);
+        let candidate = resolve_relative(Path::new(binary_name), cwd)?;
         check_candidate(candidate, &cfg, &mut seen, &mut results, first_only);
     } else if let Some(path_list) = paths {
+        if path_list.is_empty() {
+            return Err(Error::CannotFindBinaryPath);
+        }
         for dir in env::split_paths(path_list) {
-            if dir.as_os_str().is_empty() {
-                continue;
-            }
-            let abs_dir = resolve_relative(dir.as_path(), cwd);
+            let dir_path = if dir.as_os_str().is_empty() {
+                if !EMPTY_PATH_IS_CWD {
+                    continue;
+                }
+                Path::new(".")
+            } else {
+                dir.as_path()
+            };
+            let abs_dir = resolve_relative(dir_path, cwd)?;
             let candidate = abs_dir.join(Path::new(binary_name));
             if check_candidate(candidate, &cfg, &mut seen, &mut results, first_only) {
                 break;
@@ -207,13 +250,67 @@ fn find_binaries(
     }
 }
 
-fn resolve_relative(path: &Path, cwd: &Path) -> PathBuf {
-    if path.is_absolute() {
-        path.to_path_buf()
-    } else if path == Path::new(".") {
-        cwd.to_path_buf()
+#[cfg(target_os = "windows")]
+fn drive_relative_tail(path: &Path) -> Option<(u8, &OsStr)> {
+    let b = path.as_os_str().as_encoded_bytes();
+    if b.len() >= 2
+        && b[1] == b':'
+        && (b[0] as char).is_ascii_alphabetic()
+        && (b.len() == 2 || (b[2] != b'\\' && b[2] != b'/'))
+    {
+        // SAFETY: `b` was sliced immediately after the ASCII `:` byte of a
+        // valid `OsStr`, preserving UTF-8 / WTF-8 validity.
+        let tail = unsafe { OsStr::from_encoded_bytes_unchecked(&b[2..]) };
+        return Some((b[0].to_ascii_lowercase(), tail));
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn drive_letter(path: &Path) -> Option<u8> {
+    let b = path.as_os_str().as_encoded_bytes();
+    if b.len() >= 2 && b[1] == b':' && (b[0] as char).is_ascii_alphabetic() {
+        Some(b[0].to_ascii_lowercase())
     } else {
-        cwd.join(path)
+        None
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn resolve_relative(path: &Path, cwd: &mut CwdSource) -> Result<PathBuf, Error> {
+    if path.is_absolute() {
+        return Ok(path.to_path_buf());
+    }
+    if let Some((drive, tail)) = drive_relative_tail(path) {
+        return match cwd.get() {
+            Ok(cwd_path) if drive_letter(cwd_path) == Some(drive) => {
+                if tail.is_empty() {
+                    Ok(cwd_path.to_path_buf())
+                } else {
+                    Ok(cwd_path.join(tail))
+                }
+            }
+            _ => Ok(path.to_path_buf()),
+        };
+    }
+    let cwd_path = cwd.get()?;
+    if path == Path::new(".") {
+        Ok(cwd_path.to_path_buf())
+    } else {
+        Ok(cwd_path.join(path))
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn resolve_relative(path: &Path, cwd: &mut CwdSource) -> Result<PathBuf, Error> {
+    if path.is_absolute() {
+        return Ok(path.to_path_buf());
+    }
+    let cwd_path = cwd.get()?;
+    if path == Path::new(".") {
+        Ok(cwd_path.to_path_buf())
+    } else {
+        Ok(cwd_path.join(path))
     }
 }
 
@@ -378,8 +475,25 @@ fn has_path_separator(name: &OsStr) -> bool {
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "js")))]
+const X_OK: i32 = 1;
+
+#[cfg(not(any(target_os = "windows", target_os = "js")))]
+extern "C" {
+    #[link_name = "access"]
+    fn c_access(path: *const u8, mode: i32) -> i32;
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "js")))]
 fn is_executable(path: &Path) -> bool {
-    fs::metadata(path).is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111) != 0)
+    let is_exec_file = fs::metadata(path)
+        .is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111) != 0);
+    if !is_exec_file {
+        return false;
+    }
+    let Ok(cpath) = CString::new(path.as_os_str().as_encoded_bytes().to_vec()) else {
+        return false;
+    };
+    unsafe { c_access(cpath.as_ptr(), X_OK) == 0 }
 }
 
 #[cfg(target_os = "js")]
@@ -425,18 +539,44 @@ fn check_candidate(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::{
+        process,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
 
     use super::*;
 
     static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
-    fn make_temp_dir(label: &str) -> PathBuf {
-        let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = env::temp_dir().join(format!("fero-which-test-{}-{}", label, id));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
+    struct TempDirGuard {
+        path: PathBuf,
+    }
+
+    impl TempDirGuard {
+        fn new(label: &str) -> TempDirGuard {
+            let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+            let dir = env::temp_dir().join(
+                format!(
+                "fero-which-test-{}-{}-{}",
+                label,
+                process::id(),
+                id
+            ),
+            );
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            TempDirGuard { path: dir }
+        }
+
+        fn path(&self) -> &Path {
+            self.path.as_path()
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
     }
 
     #[cfg(target_os = "windows")]
@@ -491,25 +631,27 @@ mod tests {
 
     #[test]
     fn none_or_empty_paths_for_bare_name_returns_error() {
-        let dir = make_temp_dir("empty-paths");
-        let _exe = create_executable(&dir, &format!("tool{}", env::consts::EXE_SUFFIX));
-        assert_eq!(which_in("tool", None, &dir), Err(Error::CannotFindBinaryPath));
+        let dir = TempDirGuard::new("empty-paths");
+        let _exe = create_executable(dir.path(), &format!("tool{}", env::consts::EXE_SUFFIX));
         assert_eq!(
-            which_in("tool", Some(OsStr::new("")), &dir),
+            which_in("tool", None, dir.path()),
             Err(Error::CannotFindBinaryPath)
         );
         assert_eq!(
-            which_in_all("tool", None, &dir),
+            which_in("tool", Some(OsStr::new("")), dir.path()),
             Err(Error::CannotFindBinaryPath)
         );
-        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(
+            which_in_all("tool", None, dir.path()),
+            Err(Error::CannotFindBinaryPath)
+        );
     }
 
     #[test]
     fn finds_in_path_respecting_order_and_all_matches() {
-        let root = make_temp_dir("order");
-        let dir1 = root.join("bin1");
-        let dir2 = root.join("bin2");
+        let root = TempDirGuard::new("order");
+        let dir1 = root.path().join("bin1");
+        let dir2 = root.path().join("bin2");
         fs::create_dir_all(&dir1).unwrap();
         fs::create_dir_all(&dir2).unwrap();
 
@@ -518,19 +660,17 @@ mod tests {
         let exe2 = create_executable(&dir2, name.as_str());
 
         let joined = env::join_paths([dir1.as_path(), dir2.as_path()]).unwrap();
-        let first = which_in("mytool", Some(joined.as_os_str()), &root).unwrap();
+        let first = which_in("mytool", Some(joined.as_os_str()), root.path()).unwrap();
         assert_eq!(first, exe1);
 
-        let all = which_in_all("mytool", Some(joined.as_os_str()), &root).unwrap();
+        let all = which_in_all("mytool", Some(joined.as_os_str()), root.path()).unwrap();
         assert_eq!(all, vec![exe1, exe2]);
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn deduplicates_repeated_path_entries() {
-        let root = make_temp_dir("dedup");
-        let dir1 = root.join("bin");
+        let root = TempDirGuard::new("dedup");
+        let dir1 = root.path().join("bin");
         fs::create_dir_all(&dir1).unwrap();
 
         let name = format!("dup{}", env::consts::EXE_SUFFIX);
@@ -540,17 +680,15 @@ mod tests {
         with_slash.push(std::path::MAIN_SEPARATOR_STR);
         let joined = env::join_paths([dir1.as_os_str(), with_slash.as_os_str()]).unwrap();
 
-        let all = which_in_all("dup", Some(joined.as_os_str()), &root).unwrap();
+        let all = which_in_all("dup", Some(joined.as_os_str()), root.path()).unwrap();
         assert_eq!(all, vec![exe1]);
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn ignores_directories_with_matching_name() {
-        let root = make_temp_dir("dir-skip");
-        let dir1 = root.join("bin1");
-        let dir2 = root.join("bin2");
+        let root = TempDirGuard::new("dir-skip");
+        let dir1 = root.path().join("bin1");
+        let dir2 = root.path().join("bin2");
         fs::create_dir_all(&dir1).unwrap();
         fs::create_dir_all(&dir2).unwrap();
 
@@ -559,59 +697,89 @@ mod tests {
         let real_exe = create_executable(&dir2, name.as_str());
 
         let joined = env::join_paths([dir1.as_path(), dir2.as_path()]).unwrap();
-        let found = which_in("prog", Some(joined.as_os_str()), &root).unwrap();
+        let found = which_in("prog", Some(joined.as_os_str()), root.path()).unwrap();
         assert_eq!(found, real_exe);
 
         let only_dir1 = env::join_paths([dir1.as_path()]).unwrap();
         assert_eq!(
-            which_in("prog", Some(only_dir1.as_os_str()), &root),
+            which_in("prog", Some(only_dir1.as_os_str()), root.path()),
             Err(Error::CannotFindBinaryPath)
         );
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn resolves_direct_absolute_and_relative_paths() {
-        let root = make_temp_dir("direct");
-        let sub = root.join("sub");
+        let root = TempDirGuard::new("direct");
+        let sub = root.path().join("sub");
         fs::create_dir_all(&sub).unwrap();
 
         let name = format!("directbin{}", env::consts::EXE_SUFFIX);
         let exe = create_executable(&sub, name.as_str());
 
         // Absolute path works even when `paths` is None
-        let abs_found = which_in(exe.as_os_str(), None, &root).unwrap();
+        let abs_found = which_in(exe.as_os_str(), None, root.path()).unwrap();
         assert_eq!(abs_found, exe);
 
         // Relative path with separator resolved against `cwd` even when `paths`
         // is None
         let rel = format!("sub/{}", name);
-        let rel_found = which_in(rel.as_str(), None, &root).unwrap();
+        let rel_found = which_in(rel.as_str(), None, root.path()).unwrap();
         assert_eq!(rel_found, exe);
 
         // Without extension on Windows (or exact on Unix) via relative path
         let rel_stem = "sub/directbin";
-        let rel_stem_found = which_in(rel_stem, None, &root).unwrap();
+        let rel_stem_found = which_in(rel_stem, None, root.path()).unwrap();
         assert_eq!(rel_stem_found, exe);
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn resolves_relative_entries_in_path_against_cwd() {
-        let root = make_temp_dir("rel-path-entry");
-        let sub = root.join("tools");
+        let root = TempDirGuard::new("rel-path-entry");
+        let sub = root.path().join("tools");
         fs::create_dir_all(&sub).unwrap();
 
         let name = format!("reltool{}", env::consts::EXE_SUFFIX);
         let exe = create_executable(&sub, name.as_str());
 
         let joined = env::join_paths([Path::new("."), Path::new("tools")]).unwrap();
-        let found = which_in("reltool", Some(joined.as_os_str()), &root).unwrap();
+        let found = which_in("reltool", Some(joined.as_os_str()), root.path()).unwrap();
         assert_eq!(found, exe);
+    }
 
-        let _ = fs::remove_dir_all(&root);
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn posix_empty_path_component_resolves_to_cwd() {
+        let root = TempDirGuard::new("posix-empty-comp");
+        let other = root.path().join("other");
+        fs::create_dir_all(&other).unwrap();
+
+        let cwd_exe = create_executable(root.path(), "cwdbin");
+        let other_exe = create_executable(&other, "cwdbin");
+
+        // Leading colon (`:/other`) checks cwd before `/other`.
+        let leading = format!(":{}", other.display());
+        assert_eq!(
+            which_in("cwdbin", Some(OsStr::new(leading.as_str())), root.path()).unwrap(),
+            cwd_exe
+        );
+        assert_eq!(
+            which_in_all("cwdbin", Some(OsStr::new(leading.as_str())), root.path()).unwrap(),
+            vec![cwd_exe.clone(), other_exe.clone()]
+        );
+
+        // Trailing colon (`/other:`) checks `/other` before cwd.
+        let trailing = format!("{}:", other.display());
+        assert_eq!(
+            which_in_all("cwdbin", Some(OsStr::new(trailing.as_str())), root.path()).unwrap(),
+            vec![other_exe.clone(), cwd_exe.clone()]
+        );
+
+        // Double colon (`/other::/other`) checks cwd between them and deduplicates.
+        let middle = format!("{}::{}", other.display(), other.display());
+        assert_eq!(
+            which_in_all("cwdbin", Some(OsStr::new(middle.as_str())), root.path()).unwrap(),
+            vec![other_exe, cwd_exe]
+        );
     }
 
     #[cfg(target_os = "windows")]
@@ -636,40 +804,42 @@ mod tests {
         );
 
         // Candidate with dot in stem + PATHEXT appending + as-is precedence
-        let root = make_temp_dir("win-pathext");
-        let exe = create_executable(&root, "my.tool.exe");
-        let bat = create_executable(&root, "my.tool.bat");
+        let root = TempDirGuard::new("win-pathext");
+        let exe = create_executable(root.path(), "my.tool.exe");
+        let bat = create_executable(root.path(), "my.tool.bat");
 
-        let found = which_in("my.tool", Some(root.as_os_str()), &root).unwrap();
+        let found = which_in("my.tool", Some(root.path().as_os_str()), root.path()).unwrap();
         assert_eq!(found, exe);
 
-        let all = which_in_all("my.tool", Some(root.as_os_str()), &root).unwrap();
+        let all = which_in_all("my.tool", Some(root.path().as_os_str()), root.path()).unwrap();
         assert_eq!(all, vec![exe.clone(), bat.clone()]);
 
         // When candidate with extension also exists as-is, as-is is tested
         // first
-        let as_is = create_executable(&root, "my.tool");
-        let found_as_is = which_in("my.tool", Some(root.as_os_str()), &root).unwrap();
+        let as_is = create_executable(root.path(), "my.tool");
+        let found_as_is = which_in("my.tool", Some(root.path().as_os_str()), root.path()).unwrap();
         assert_eq!(found_as_is, as_is);
-        let all_with_as_is = which_in_all("my.tool", Some(root.as_os_str()), &root).unwrap();
+        let all_with_as_is =
+            which_in_all("my.tool", Some(root.path().as_os_str()), root.path()).unwrap();
         assert_eq!(all_with_as_is, vec![as_is, exe.clone(), bat.clone()]);
 
         // Extensionless file is not matched by bare name on Windows
-        let _plain = create_executable(&root, "plain");
+        let _plain = create_executable(root.path(), "plain");
         assert_eq!(
-            which_in("plain", Some(root.as_os_str()), &root),
+            which_in("plain", Some(root.path().as_os_str()), root.path()),
             Err(Error::CannotFindBinaryPath)
         );
 
         // Explicit extension is tested as-is first
-        let explicit = which_in("my.tool.bat", Some(root.as_os_str()), &root).unwrap();
+        let explicit = which_in("my.tool.bat", Some(root.path().as_os_str()), root.path()).unwrap();
         assert_eq!(explicit, bat);
 
         // Case-insensitive deduplication in which_in_all
-        let upper_root = root.to_string_lossy().to_ascii_uppercase();
+        let upper_root = root.path().to_string_lossy().to_ascii_uppercase();
         let dup_paths =
-            env::join_paths([root.as_os_str(), OsStr::new(upper_root.as_str())]).unwrap();
-        let deduped = which_in_all("my.tool.exe", Some(dup_paths.as_os_str()), &root).unwrap();
+            env::join_paths([root.path().as_os_str(), OsStr::new(upper_root.as_str())]).unwrap();
+        let deduped =
+            which_in_all("my.tool.exe", Some(dup_paths.as_os_str()), root.path()).unwrap();
         assert_eq!(deduped.len(), 1);
 
         // Drive prefix treated as direct path
@@ -678,7 +848,22 @@ mod tests {
         assert!(has_path_separator(OsStr::new("a/b")));
         assert!(!has_path_separator(OsStr::new("foo.exe")));
 
-        let _ = fs::remove_dir_all(&root);
+        // Drive-relative resolution: same drive joins cwd; different drive
+        // stays drive-relative instead of resolving under the wrong drive.
+        let mut cwd_c = CwdSource::Explicit(Path::new("C:\\work"));
+        assert_eq!(
+            resolve_relative(Path::new("C:sub\\foo.exe"), &mut cwd_c).unwrap(),
+            PathBuf::from("C:\\work\\sub\\foo.exe")
+        );
+        assert_eq!(
+            resolve_relative(Path::new("D:foo.exe"), &mut cwd_c).unwrap(),
+            PathBuf::from("D:foo.exe")
+        );
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "js")))]
+    extern "C" {
+        fn geteuid() -> u32;
     }
 
     #[cfg(not(any(target_os = "windows", target_os = "js")))]
@@ -687,22 +872,30 @@ mod tests {
         let sh = which("sh").unwrap();
         assert!(sh.is_file());
 
-        let root = make_temp_dir("unix-exec");
-        let non_exec = root.join("script");
+        let root = TempDirGuard::new("unix-exec");
+        let non_exec = root.path().join("script");
         fs::write(&non_exec, b"#!/bin/sh\n").unwrap();
         fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).unwrap();
 
         assert_eq!(
-            which_in("script", Some(root.as_os_str()), &root),
+            which_in("script", Some(root.path().as_os_str()), root.path()),
             Err(Error::CannotFindBinaryPath)
         );
 
+        // When not running as root, a file executable only by group/other (not
+        // the owning user) must be rejected by `access(X_OK)`.
+        if unsafe { geteuid() } != 0 {
+            fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o055)).unwrap();
+            assert_eq!(
+                which_in("script", Some(root.path().as_os_str()), root.path()),
+                Err(Error::CannotFindBinaryPath)
+            );
+        }
+
         fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(
-            which_in("script", Some(root.as_os_str()), &root).unwrap(),
+            which_in("script", Some(root.path().as_os_str()), root.path()).unwrap(),
             non_exec
         );
-
-        let _ = fs::remove_dir_all(&root);
     }
 }

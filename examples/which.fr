@@ -1,0 +1,39 @@
+//! Demonstrates locating executables with `which`, `which_all`, and `which_in`.
+//!
+//! Run with: `fero run --example which -- <program>`
+
+use std::env;
+
+#[cfg(target_os = "windows")]
+const DEFAULT_PROGRAM: &str = "cmd";
+#[cfg(not(target_os = "windows"))]
+const DEFAULT_PROGRAM: &str = "sh";
+
+fn main() {
+    let program = env::args()
+        .nth(1)
+        .unwrap_or_else(|| DEFAULT_PROGRAM.to_string());
+
+    println!("Looking up `{}` in PATH:", program);
+    match which::which(program.as_str()) {
+        Ok(path) => println!("  first match: {}", path.display()),
+        Err(e) => println!("  not found: {}", e),
+    }
+
+    match which::which_all(program.as_str()) {
+        Ok(paths) => {
+            println!("  all matches ({}):", paths.len());
+            for p in paths.iter() {
+                println!("    - {}", p.display());
+            }
+        }
+        Err(e) => println!("  which_all error: {}", e),
+    }
+
+    if let (Some(path_var), Ok(cwd)) = (env::var_os("PATH"), env::current_dir()) {
+        match which::which_in(program.as_str(), Some(path_var.as_os_str()), cwd) {
+            Ok(path) => println!("  via which_in: {}", path.display()),
+            Err(e) => println!("  via which_in: {}", e),
+        }
+    }
+}
